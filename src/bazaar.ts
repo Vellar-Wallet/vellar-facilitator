@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { x402Facilitator } from "@x402/core/facilitator";
+import type { PaymentPayload, PaymentRequirements, SettleResponse } from "@x402/core/types";
 import { BAZAAR, extractDiscoveryInfo } from "@x402/extensions/bazaar";
 import type { BazaarCatalog } from "./catalog.js";
 import { verifyResourceOwnership, type OwnershipVerdict } from "./ownership.js";
@@ -125,17 +126,32 @@ export interface RegisterBazaarOptions {
  *
  * Cataloging must never affect settlement: the hook swallows its own errors.
  */
+/** What the after-settle hook receives, and what a non-Stellar rail (Circle
+ *  Gateway) hands in itself, since it never runs through facilitator.settle(). */
+export interface SettledPayment {
+  paymentPayload: PaymentPayload;
+  requirements: PaymentRequirements;
+  result: SettleResponse;
+}
+
+export interface BazaarHandle {
+  /** The exact catalog-on-settle logic the Stellar after-settle hook runs.
+   *  Never throws: it swallows and records its own failures. Call it inside
+   *  withCatalogOutcomeCapture to read back what it decided. */
+  catalogSettlement(ctx: SettledPayment): Promise<void>;
+}
+
 export function registerBazaar(
   facilitator: x402Facilitator,
   catalog: BazaarCatalog,
   options: RegisterBazaarOptions = {},
-): void {
+): BazaarHandle {
   facilitator.registerExtension(BAZAAR);
   const verifyOwnership = options.verifyOwnership ?? verifyResourceOwnership;
   const auditStore = options.auditStore;
   const rotationMarker = options.rotationMarker;
 
-  facilitator.onAfterSettle(async ({ paymentPayload, requirements, result }) => {
+  const catalogSettlement = async ({ paymentPayload, requirements, result }: SettledPayment): Promise<void> => {
     try {
       if (!result.success) return;
 
@@ -314,5 +330,8 @@ export function registerBazaar(
       const slot = catalogOutcomeStore.getStore();
       if (slot && !slot.outcome) slot.outcome = { cataloged: false, reason: "cataloging_error" };
     }
-  });
+  };
+
+  facilitator.onAfterSettle(catalogSettlement);
+  return { catalogSettlement };
 }
