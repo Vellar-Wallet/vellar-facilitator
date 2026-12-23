@@ -48,6 +48,7 @@ import {
   startAlertPoller,
 } from "./admin.js";
 import { registerAdminRoutes } from "./adminRoutes.js";
+import { mergeSupported, type GatewaySettlementProvider } from "./gateway.js";
 
 interface FacilitatorRequestBody {
   x402Version?: number;
@@ -227,6 +228,15 @@ export async function buildServer(
    * in the isDirectRun boot block below.
    */
   rotationMarkerPayTo?: string,
+  /**
+   * Circle Gateway Nanopayments provider (src/gateway.ts). Appended at the end
+   * for the same reason as `rotationMarkerPayTo` above. Undefined means Gateway
+   * is entirely inactive: /verify, /settle and /supported behave exactly as
+   * they did before it existed. When set, a request whose paymentRequirements
+   * are a Gateway batch payment is routed to Circle and never touches the
+   * Stellar pipeline (XDR parsing, channel pool, sponsor spend, bonding).
+   */
+  gateway?: GatewaySettlementProvider,
 ) {
   const { facilitator, pool } = built;
   // G-10 — one shared RPC client for reconciliation's getTransaction calls.
@@ -552,7 +562,15 @@ export async function buildServer(
       "stellar:pubnet": [],
       ...catalog.assetsByNetwork(),
     };
-    return { ...facilitator.getSupported(), catalogAssets };
+    const base = facilitator.getSupported();
+    if (!gateway) return { ...base, catalogAssets };
+    try {
+      return { ...mergeSupported(base, await gateway.getSupported()), catalogAssets };
+    } catch (err) {
+      // Gateway being unreachable must never take down the Stellar surface.
+      app.log.warn({ err }, "[gateway] getSupported failed; serving Stellar kinds only");
+      return { ...base, catalogAssets };
+    }
   });
 
   app.post<{ Body: FacilitatorRequestBody }>("/verify", async (request, reply) => {
@@ -575,6 +593,19 @@ export async function buildServer(
           detail: "paymentPayload and paymentRequirements are required",
         }),
       );
+    }
+    // Circle Gateway batch payments are not Stellar transactions: route them to
+    // Gateway before the Stellar-XDR shape check below would reject them.
+    if (gateway?.handles(paymentRequirements)) {
+      try {
+        const result = await gateway.verify(paymentPayload, paymentRequirements);
+        incrementVerifyTotal(result.isValid === true ? "success" : "failure");
+        return result;
+      } catch (err) {
+        request.log.error({ err }, "[gateway] verify failed");
+        incrementVerifyTotal("failure");
+        return reply.status(502).send(verifyError("gateway_unavailable", { network: paymentRequirements.network }));
+      }
     }
     // Fix 2: shed obviously-malformed payloads at the route, before spending an
     // RPC simulation. /verify is the free amplification path (an invalid payload
@@ -1126,6 +1157,22 @@ export async function buildServer(
 
   app.post<{ Body: FacilitatorRequestBody }>("/settle", async (request, reply) => {
     const { paymentPayload, paymentRequirements } = request.body ?? {};
+    // Circle Gateway batch payments settle through Gateway, not the Stellar
+    // pipeline, and are not dedup-keyed by a Stellar transaction hash. Gateway's
+    // settle() is itself the idempotent, guaranteed-settlement call.
+    if (paymentPayload && paymentRequirements && gateway?.handles(paymentRequirements)) {
+      try {
+        const result = await gateway.settle(paymentPayload, paymentRequirements);
+        incrementSettleTotal(result.success === true ? "success" : "failure");
+        if (result.success !== true) incrementSettleErrorsTotal("other");
+        return result;
+      } catch (err) {
+        request.log.error({ err }, "[gateway] settle failed");
+        incrementSettleTotal("failure");
+        incrementSettleErrorsTotal("other");
+        return reply.status(502).send(settleError(paymentRequirements.network, "gateway_unavailable"));
+      }
+    }
     // Idempotency guard (2026-09-19 incident — see settleDedup's own doc
     // comment above for the full account). txHash is undefined both for a
     // missing/malformed body (nothing to hash) and for the pathological case
@@ -1603,6 +1650,14 @@ if (isDirectRun) {
   // needs the SAME ChannelPool instance the facilitator settles through, and a
   // second buildFacilitator() call would construct a second, disconnected pool.
   const built = buildFacilitator(config);
+  // Circle Gateway Nanopayments (opt-in; see src/gateway.ts). Imported lazily so
+  // a deployment that never sets GATEWAY_FACILITATOR_URL never loads the SDK.
+  const gateway = config.gatewayUrl
+    ? (await import("./gateway.js")).createGatewayProvider({ url: config.gatewayUrl })
+    : undefined;
+  if (gateway) {
+    console.log(`[gateway] Circle Gateway Nanopayments enabled via ${config.gatewayUrl}`);
+  }
   const app = await buildServer(
     built,
     catalog,
@@ -1616,6 +1671,7 @@ if (isDirectRun) {
     payability,
     rpcUrl,
     sponsorPub,
+    gateway,
   );
 
   // Basic alerting (spec §6) — only meaningful with a console to read the

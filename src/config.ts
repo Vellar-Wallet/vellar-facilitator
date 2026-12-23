@@ -18,6 +18,13 @@ export interface FacilitatorConfig {
    *  authored — contracts/upto-vellar/; deployment record and verified wasm
    *  hash in docs/upto-vellar-deployment.md. */
   uptoContractId: string | undefined;
+  /** Circle Gateway Nanopayments API base URL (e.g.
+   *  https://gateway-api-testnet.circle.com for Arc testnet). Set => payments
+   *  whose requirements are a Gateway batch payment are verified and settled
+   *  through Circle Gateway (src/gateway.ts) and Gateway's supported kinds are
+   *  merged into /supported. Unset => Gateway is entirely inactive and every
+   *  route behaves exactly as before. */
+  gatewayUrl?: string | undefined;
   /** Our deployed `bond-escrow` contract (C…). Set ⇒ a settled payment is
    *  registered with it (giving the payer standing to dispute) as part of
    *  /settle. Unset ⇒ bonding is entirely inactive; settlement behaves
@@ -370,6 +377,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): FacilitatorCon
     channelAccountSecretKeys,
     maxTransactionFeeStroops,
     uptoContractId: parseUptoContractId(env.UPTO_CONTRACT_ID),
+    gatewayUrl: parseGatewayUrl(env.GATEWAY_FACILITATOR_URL),
     bondEscrowContractId,
     bondEscrowAdminSecretKey,
     channelAccountMinStroops,
@@ -385,6 +393,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): FacilitatorCon
 
 /** A present-but-malformed contract ID must fail the boot, not silently
  *  disable the scheme it configures — the operator set it on purpose. */
+/** Fail the boot on a malformed value rather than silently leave Gateway off
+ *  when the operator plainly meant to turn it on (same posture as the contract
+ *  ID parsers below). https only: this URL receives signed payment payloads. */
+function parseGatewayUrl(raw: string | undefined): string | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`[config] GATEWAY_FACILITATOR_URL is set but is not a valid URL: ${raw}`);
+  }
+  if (url.protocol !== "https:") {
+    throw new Error(`[config] GATEWAY_FACILITATOR_URL must be https, got: ${url.protocol}//`);
+  }
+  return raw.replace(/\/+$/, "");
+}
+
 function parseUptoContractId(raw: string | undefined): string | undefined {
   if (raw === undefined || raw === "") return undefined;
   if (!/^C[A-Z2-7]{55}$/.test(raw)) {
