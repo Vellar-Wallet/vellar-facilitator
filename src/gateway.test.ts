@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { CIRCLE_BATCHING_NAME, isBatchPayment } from "@circle-fin/x402-batching";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { declareDiscoveryExtension } from "@x402/extensions/bazaar";
 import { KillSwitch } from "./admin.js";
 import { BazaarCatalog } from "./catalog.js";
 import { loadConfig } from "./config.js";
@@ -92,9 +93,9 @@ function fakeClient(over: Partial<GatewayClientLike> = {}): GatewayClientLike & 
 
 async function serverWith(
   client: GatewayClientLike | undefined,
-  opts: { admin?: AdminOptions; timeoutMs?: number; url?: string } = {},
+  opts: { admin?: AdminOptions; timeoutMs?: number; url?: string; catalog?: BazaarCatalog } = {},
 ) {
-  const catalog = await BazaarCatalog.create();
+  const catalog = opts.catalog ?? (await BazaarCatalog.create());
   const gateway = client || opts.url
     ? createGatewayProvider({
         url: opts.url ?? "https://gateway.test",
@@ -466,6 +467,100 @@ describe("Circle Gateway: the real Circle client against a local stub of Gateway
     });
     expect(res.statusCode).toBe(502);
     expect(res.json()).toMatchObject({ success: false, errorReason: "gateway_timeout" });
+    await app.close();
+  });
+});
+
+describe("Circle Gateway: Bazaar listing (catalog-on-settle)", () => {
+  function discoveryPayload() {
+    const extensions = declareDiscoveryExtension({
+      input: { city: "lagos" },
+      inputSchema: { properties: { city: { type: "string" } }, required: ["city"] },
+    }) as Record<string, { info: { input: Record<string, unknown> } }>;
+    extensions.bazaar!.info.input.method = "GET";
+    return {
+      x402Version: 2,
+      resource: {
+        url: "https://api.example.com/weather?city=lagos",
+        description: "Hourly weather data",
+        mimeType: "application/json",
+        serviceName: "WeatherSvc",
+        tags: ["weather"],
+      },
+      accepted: GATEWAY_REQUIREMENTS,
+      payload: EVM_PAYLOAD.payload,
+      extensions,
+    };
+  }
+
+  it("lists the resource in the Bazaar after Circle settles, with the Arc network and USDC asset", async () => {
+    const catalog = await BazaarCatalog.create();
+    const app = await serverWith(fakeClient(), { catalog });
+    const res = await app.inject({
+      method: "POST",
+      url: "/settle",
+      payload: { paymentPayload: discoveryPayload(), paymentRequirements: GATEWAY_REQUIREMENTS },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ success: true });
+    expect(catalog.size).toBe(1);
+    const item = catalog.list().items[0]!;
+    expect(item.resource).toBe("https://api.example.com/weather");
+    expect(item.accepts[0]).toMatchObject({
+      network: "eip155:5042002",
+      asset: GATEWAY_REQUIREMENTS.asset,
+      payTo: GATEWAY_REQUIREMENTS.payTo,
+    });
+    // Same EXTENSION-RESPONSES header the Stellar path sets.
+    expect(res.headers["extension-responses"]).toBeDefined();
+    await app.close();
+  });
+
+  it("does not list anything when Circle reports the settle failed", async () => {
+    const catalog = await BazaarCatalog.create();
+    const failing = fakeClient({
+      settle: vi.fn(async () => ({
+        success: false,
+        errorReason: "insufficient_balance",
+        transaction: "",
+        network: "eip155:5042002" as const,
+      })),
+    });
+    const app = await serverWith(failing, { catalog });
+    await app.inject({
+      method: "POST",
+      url: "/settle",
+      payload: { paymentPayload: discoveryPayload(), paymentRequirements: GATEWAY_REQUIREMENTS },
+    });
+    expect(catalog.size).toBe(0);
+    await app.close();
+  });
+
+  it("does not list a payment that carries no discovery extension", async () => {
+    const catalog = await BazaarCatalog.create();
+    const app = await serverWith(fakeClient(), { catalog });
+    await app.inject({
+      method: "POST",
+      url: "/settle",
+      payload: { paymentPayload: { ...discoveryPayload(), extensions: {} }, paymentRequirements: GATEWAY_REQUIREMENTS },
+    });
+    expect(catalog.size).toBe(0);
+    await app.close();
+  });
+
+  it("serves the listing back with network and asset filters, alongside nothing Stellar", async () => {
+    const catalog = await BazaarCatalog.create();
+    const app = await serverWith(fakeClient(), { catalog });
+    await app.inject({
+      method: "POST",
+      url: "/settle",
+      payload: { paymentPayload: discoveryPayload(), paymentRequirements: GATEWAY_REQUIREMENTS },
+    });
+    const hit = await app.inject({ method: "GET", url: "/discovery/resources?network=eip155:5042002" });
+    expect(hit.statusCode).toBe(200);
+    expect(JSON.stringify(hit.json())).toContain("api.example.com/weather");
+    const miss = await app.inject({ method: "GET", url: "/discovery/resources?network=stellar:pubnet" });
+    expect(JSON.stringify(miss.json())).not.toContain("api.example.com/weather");
     await app.close();
   });
 });

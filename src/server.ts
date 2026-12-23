@@ -5,7 +5,7 @@ import cors from "@fastify/cors";
 import cookie from "@fastify/cookie";
 import { Networks, TransactionBuilder, rpc } from "@stellar/stellar-sdk";
 import { getNetworkPassphrase } from "@x402/stellar";
-import type { Network, PaymentPayload, PaymentRequirements } from "@x402/core/types";
+import type { Network, PaymentPayload, PaymentRequirements, SettleResponse } from "@x402/core/types";
 import { loadConfig } from "./config.js";
 import { buildFacilitator, withChannelAcquisitionCapture, type BuiltFacilitator } from "./facilitator.js";
 import { LibsqlCatalogStore } from "./store.js";
@@ -315,7 +315,7 @@ export async function buildServer(
   // `req.ip` is the proxy address, which is only ever used as the fallback when
   // no X-Forwarded-For header is present at all, i.e. a direct connection.
   const app = Fastify({ logger: true, bodyLimit });
-  registerBazaar(facilitator, catalog, {
+  const bazaar = registerBazaar(facilitator, catalog, {
     ...(admin ? { auditStore: admin.store } : {}),
     rotationMarker: { payTo: rotationMarkerPayTo, scheme: "exact", network },
   });
@@ -1175,9 +1175,27 @@ export async function buildServer(
       const gatewayStart = performance.now();
       let gatewayOutcome: "success" | "failure" = "failure";
       try {
-        const result = await gateway.settle(paymentPayload, paymentRequirements);
+        // Catalog-on-settle, same as the Stellar path: a Gateway payment that
+        // Circle accepted lists the resource in the Bazaar through the SAME
+        // function the Stellar after-settle hook runs (ownership binding,
+        // routability, G-2 displacement, audit log all included). Only a
+        // successful settle is cataloged, and cataloging never fails the settle.
+        const { value: result, catalogOutcome } = await withCatalogOutcomeCapture(async () => {
+          const settled = await gateway.settle(paymentPayload, paymentRequirements);
+          if (settled.success === true) {
+            await bazaar.catalogSettlement({
+              paymentPayload: paymentPayload as PaymentPayload,
+              requirements: paymentRequirements as PaymentRequirements,
+              result: settled as SettleResponse,
+            });
+          }
+          return settled;
+        });
         gatewayOutcome = result.success === true ? "success" : "failure";
         if (result.success !== true) incrementSettleErrorsTotal("other");
+        if (catalogOutcome) {
+          reply.header("extension-responses", buildExtensionResponsesHeader(catalogOutcome));
+        }
         return result;
       } catch (err) {
         request.log.error({ err }, "[gateway] settle failed");

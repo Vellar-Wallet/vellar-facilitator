@@ -51,11 +51,23 @@ same as for a Stellar payment. `/verify` is read-only and keeps working.
 - Gateway-reported failures (for example an insufficient Gateway balance) are passed through
   to the caller unchanged.
 
+## Bazaar listing
+
+A Gateway payment that Circle settles successfully and that carries the Bazaar discovery
+extension is cataloged exactly like a Stellar one. `/settle` calls the same
+`catalogSettlement` function the Stellar after-settle hook runs, so ownership binding,
+routability checks, displacement, the audit log and the `extension-responses` header all
+behave the same. The listing carries the Gateway network (for example `eip155:5042002`) and
+asset, so it is found with `GET /discovery/resources?network=eip155:5042002`. A failed
+Gateway settle, or a payment with no discovery extension, lists nothing.
+
 ## Not covered here
 
-Stellar-only features do not apply to Gateway payments: the Bazaar catalog-on-settle hook,
-spend-policy budgets and bond registration run inside the Stellar settle pipeline. How
-Gateway settlements should appear in the Bazaar is tracked separately.
+The Stellar-only parts of the settle pipeline do not apply to Gateway payments: XDR checks,
+the sponsor balance guard, channel-pool handling, the stroop-denominated spend policy and
+bond registration. Buyer-side spending limits enforced by a smart wallet also cannot cover
+Gateway payments, because Nanopayments require an EOA and do not support ERC-1271 smart
+contract accounts.
 
 Code: `src/gateway.ts` (Circle SDK adapter, loaded only when the URL is set), `src/gatewayCore.ts`
 (SDK-free routing helpers), routing in `src/server.ts`, config in `src/config.ts`, tests in
