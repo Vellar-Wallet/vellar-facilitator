@@ -12,7 +12,7 @@ API, then catalogs the resource.
 
 1. **A buyer wallet.** Any EVM private key you control that is used only for this test.
 2. **Testnet USDC on Arc.** Request it from Circle's faucet at https://faucet.circle.com
-   (choose Arc Testnet) for the buyer address.
+   (choose Arc Testnet; if it is not listed, follow the Arc testnet funding steps in Circle's docs) for the buyer address.
 3. **A seller address.** Any EVM address that will receive the payment. It does not need a key.
 4. **A running facilitator pointed at Circle's testnet Gateway:**
 
