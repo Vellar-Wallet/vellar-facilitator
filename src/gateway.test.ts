@@ -1,11 +1,17 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import type { PaymentRequirements } from "@x402/core/types";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { CIRCLE_BATCHING_NAME, isBatchPayment } from "@circle-fin/x402-batching";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { KillSwitch } from "./admin.js";
 import { BazaarCatalog } from "./catalog.js";
 import { loadConfig } from "./config.js";
 import { buildFacilitator } from "./facilitator.js";
-import { createGatewayProvider, mergeSupported, type GatewayClientLike } from "./gateway.js";
-import { buildServer } from "./server.js";
+import { createGatewayProvider } from "./gateway.js";
+import { GATEWAY_BATCH_NAME, isGatewayBatchPayment, mergeSupported, type GatewayClientLike } from "./gatewayCore.js";
+import { buildServer, type AdminOptions } from "./server.js";
+import { tmpStore } from "./store.testkit.js";
 import { fakeChannelAccountSecretKeys } from "./testChannelPoolKeys.js";
 
 const testConfig = {
@@ -84,9 +90,18 @@ function fakeClient(over: Partial<GatewayClientLike> = {}): GatewayClientLike & 
   } as never;
 }
 
-async function serverWith(client: GatewayClientLike | undefined) {
+async function serverWith(
+  client: GatewayClientLike | undefined,
+  opts: { admin?: AdminOptions; timeoutMs?: number; url?: string } = {},
+) {
   const catalog = await BazaarCatalog.create();
-  const gateway = client ? createGatewayProvider({ url: "https://gateway.test", client }) : undefined;
+  const gateway = client || opts.url
+    ? createGatewayProvider({
+        url: opts.url ?? "https://gateway.test",
+        ...(client ? { client } : {}),
+        ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      })
+    : undefined;
   const app = await buildServer(
     buildFacilitator(testConfig),
     catalog,
@@ -96,7 +111,7 @@ async function serverWith(client: GatewayClientLike | undefined) {
     undefined,
     "stellar:testnet",
     undefined,
-    undefined,
+    opts.admin,
     undefined,
     undefined,
     undefined,
@@ -260,5 +275,197 @@ describe("GATEWAY_FACILITATOR_URL config", () => {
   it("fails the boot on a non-https or malformed value", () => {
     expect(() => loadConfig({ ...base, GATEWAY_FACILITATOR_URL: "http://gateway.example" })).toThrow(/must be https/);
     expect(() => loadConfig({ ...base, GATEWAY_FACILITATOR_URL: "not a url" })).toThrow(/not a valid URL/);
+  });
+});
+
+describe("Circle Gateway: operator kill switch", () => {
+  async function killableServer(enabled: boolean) {
+    const { store } = tmpStore();
+    await BazaarCatalog.create(store); // runs the store migrations (kill_switch table)
+    const killSwitch = await KillSwitch.hydrate(store, enabled);
+    const admin: AdminOptions = { adminSecret: "a-real-admin-secret-32-chars-long", killSwitch, store };
+    const client = fakeClient();
+    const app = await serverWith(client, { admin });
+    return { app, client };
+  }
+
+  it("refuses a Gateway settle with 503 service_paused and never calls Circle when the switch is on", async () => {
+    const { app, client } = await killableServer(true);
+    const res = await app.inject({
+      method: "POST",
+      url: "/settle",
+      payload: { paymentPayload: EVM_PAYLOAD, paymentRequirements: GATEWAY_REQUIREMENTS },
+    });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ error: "service_paused" });
+    expect(client.settle).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it("settles a Gateway payment normally when the switch is off", async () => {
+    const { app, client } = await killableServer(false);
+    const res = await app.inject({
+      method: "POST",
+      url: "/settle",
+      payload: { paymentPayload: EVM_PAYLOAD, paymentRequirements: GATEWAY_REQUIREMENTS },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(client.settle).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+});
+
+describe("Circle Gateway: timeouts", () => {
+  const never = () => new Promise<never>(() => {});
+
+  it("returns 502 gateway_timeout when Gateway settle hangs", async () => {
+    const app = await serverWith(fakeClient({ settle: vi.fn(never) }), { timeoutMs: 25 });
+    const res = await app.inject({
+      method: "POST",
+      url: "/settle",
+      payload: { paymentPayload: EVM_PAYLOAD, paymentRequirements: GATEWAY_REQUIREMENTS },
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.json()).toMatchObject({ success: false, errorReason: "gateway_timeout" });
+    await app.close();
+  });
+
+  it("returns 502 gateway_timeout when Gateway verify hangs", async () => {
+    const app = await serverWith(fakeClient({ verify: vi.fn(never) }), { timeoutMs: 25 });
+    const res = await app.inject({
+      method: "POST",
+      url: "/verify",
+      payload: { paymentPayload: EVM_PAYLOAD, paymentRequirements: GATEWAY_REQUIREMENTS },
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.json()).toMatchObject({ isValid: false, invalidReason: "gateway_timeout" });
+    await app.close();
+  });
+});
+
+describe("Circle Gateway: agreement with Circle's own batch detection", () => {
+  it("uses the same marker string as the SDK", () => {
+    expect(GATEWAY_BATCH_NAME).toBe(CIRCLE_BATCHING_NAME);
+  });
+
+  it.each([
+    ["gateway batch", GATEWAY_REQUIREMENTS],
+    ["stellar exact", STELLAR_REQUIREMENTS],
+    ["no extra", { ...STELLAR_REQUIREMENTS, extra: undefined } as unknown as PaymentRequirements],
+    ["other name", { ...STELLAR_REQUIREMENTS, extra: { name: "USDC" } } as unknown as PaymentRequirements],
+  ])("agrees with the SDK's isBatchPayment on: %s", (_label, requirements) => {
+    expect(isGatewayBatchPayment(requirements)).toBe(isBatchPayment(requirements as never));
+  });
+});
+
+describe("Circle Gateway: the real Circle client against a local stub of Gateway's HTTP API", () => {
+  type Seen = { method: string; url: string; contentType: string | undefined; body: unknown };
+  let stub: Server;
+  let baseUrl: string;
+  const seen: Seen[] = [];
+  let mode: "ok" | "broken" | "hang" = "ok";
+
+  const readBody = (req: IncomingMessage) =>
+    new Promise<string>((resolve) => {
+      let data = "";
+      req.on("data", (c) => (data += c));
+      req.on("end", () => resolve(data));
+    });
+
+  beforeAll(async () => {
+    stub = createServer(async (req, res) => {
+      const raw = req.method === "POST" ? await readBody(req) : "";
+      seen.push({
+        method: req.method ?? "",
+        url: req.url ?? "",
+        contentType: req.headers["content-type"],
+        body: raw ? JSON.parse(raw) : undefined,
+      });
+      if (mode === "hang") return; // never answer
+      if (mode === "broken") {
+        res.writeHead(500, { "content-type": "text/plain" });
+        res.end("upstream exploded");
+        return;
+      }
+      res.setHeader("content-type", "application/json");
+      if (req.url === "/v1/x402/verify") {
+        res.end(JSON.stringify({ isValid: true, payer: "0xbuyer" }));
+      } else if (req.url === "/v1/x402/settle") {
+        res.end(JSON.stringify({ success: true, transaction: "stub-batch-1", network: "eip155:5042002", payer: "0xbuyer" }));
+      } else if (req.url === "/v1/x402/supported") {
+        res.end(
+          JSON.stringify({
+            kinds: [{ x402Version: 2, scheme: "exact", network: "eip155:5042002", extra: { name: GATEWAY_BATCH_NAME, version: "1", verifyingContract: "0x2222" } }],
+            extensions: [],
+            signers: {},
+          }),
+        );
+      } else {
+        res.writeHead(404);
+        res.end("{}");
+      }
+    });
+    await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
+    baseUrl = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
+  });
+  afterAll(async () => {
+    stub.closeAllConnections();
+    await new Promise<void>((resolve) => stub.close(() => resolve()));
+  });
+
+  it("verify and settle reach Circle's /v1/x402 endpoints with the original payload and requirements", async () => {
+    mode = "ok";
+    seen.length = 0;
+    const app = await serverWith(undefined, { url: baseUrl });
+    const body = { paymentPayload: EVM_PAYLOAD, paymentRequirements: GATEWAY_REQUIREMENTS };
+
+    const verify = await app.inject({ method: "POST", url: "/verify", payload: body });
+    expect(verify.json()).toEqual({ isValid: true, payer: "0xbuyer" });
+    const settle = await app.inject({ method: "POST", url: "/settle", payload: body });
+    expect(settle.json()).toMatchObject({ success: true, transaction: "stub-batch-1", network: "eip155:5042002" });
+
+    const verifyReq = seen.find((r) => r.url === "/v1/x402/verify");
+    const settleReq = seen.find((r) => r.url === "/v1/x402/settle");
+    expect(verifyReq?.method).toBe("POST");
+    expect(verifyReq?.contentType).toContain("application/json");
+    expect(verifyReq?.body).toEqual(body);
+    expect(settleReq?.body).toEqual(body);
+    await app.close();
+  });
+
+  it("/supported merges the stub's kinds through the real client", async () => {
+    mode = "ok";
+    const app = await serverWith(undefined, { url: baseUrl });
+    const res = await app.inject({ method: "GET", url: "/supported" });
+    const networks = (res.json().kinds as Array<{ network: string }>).map((k) => k.network);
+    expect(networks).toContain("stellar:testnet");
+    expect(networks).toContain("eip155:5042002");
+    await app.close();
+  });
+
+  it("a non-JSON upstream error becomes 502 gateway_unavailable, not a crash", async () => {
+    mode = "broken";
+    const app = await serverWith(undefined, { url: baseUrl });
+    const res = await app.inject({
+      method: "POST",
+      url: "/settle",
+      payload: { paymentPayload: EVM_PAYLOAD, paymentRequirements: GATEWAY_REQUIREMENTS },
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.json()).toMatchObject({ success: false, errorReason: "gateway_unavailable" });
+    await app.close();
+  });
+
+  it("an unresponsive upstream becomes 502 gateway_timeout through the real client", async () => {
+    mode = "hang";
+    const app = await serverWith(undefined, { url: baseUrl, timeoutMs: 50 });
+    const res = await app.inject({
+      method: "POST",
+      url: "/settle",
+      payload: { paymentPayload: EVM_PAYLOAD, paymentRequirements: GATEWAY_REQUIREMENTS },
+    });
+    expect(res.statusCode).toBe(502);
+    expect(res.json()).toMatchObject({ success: false, errorReason: "gateway_timeout" });
+    await app.close();
   });
 });

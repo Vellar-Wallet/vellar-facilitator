@@ -1,11 +1,11 @@
-import { BatchFacilitatorClient, isBatchPayment } from "@circle-fin/x402-batching/server";
-import type {
-  PaymentPayload,
-  PaymentRequirements,
-  SettleResponse,
-  SupportedResponse,
-  VerifyResponse,
-} from "@x402/core/types";
+import { BatchFacilitatorClient } from "@circle-fin/x402-batching/server";
+import type { SettleResponse, SupportedResponse, VerifyResponse } from "@x402/core/types";
+import {
+  isGatewayBatchPayment,
+  withTimeout,
+  type GatewayClientLike,
+  type GatewaySettlementProvider,
+} from "./gatewayCore.js";
 
 /**
  * Circle Gateway Nanopayments as an OPT-IN settlement provider.
@@ -20,91 +20,63 @@ import type {
  * signed authorization against their Gateway balance and settles in batches
  * on Arc (and the other chains Gateway supports), gas-free for the buyer.
  *
- * Nothing here runs unless GATEWAY_FACILITATOR_URL is set (src/config.ts).
- * With it unset, buildServer receives no provider and every route behaves
- * exactly as it did before this file existed.
+ * THIS FILE IMPORTS THE CIRCLE SDK. server.ts therefore loads it only through a
+ * dynamic import, and only when GATEWAY_FACILITATOR_URL is set. Anything that
+ * must be available without the SDK lives in src/gatewayCore.ts.
  *
- * The router deliberately sits in front of the Stellar-specific pipeline in
- * src/server.ts, not inside it: that pipeline (XDR parsing, the sponsor
- * balance guard, channel-pool acquire/release, spend policy in stroops, bond
- * registration) is all Stellar machinery that has no meaning for an
- * EIP-3009-style Gateway authorization, and Gateway does its own screening
- * and settlement accounting.
+ * The router sits in front of the Stellar-specific pipeline in src/server.ts,
+ * not inside it: that pipeline (XDR parsing, the sponsor balance guard,
+ * channel-pool acquire/release, spend policy in stroops, bond registration) is
+ * Stellar machinery with no meaning for an EIP-3009-style Gateway
+ * authorization, and Gateway does its own screening and settlement accounting.
+ * The operator kill switch is the one pipeline gate that DOES apply, and
+ * server.ts enforces it on the Gateway path too.
  */
 
-/** The subset of BatchFacilitatorClient this module calls. A narrow interface
- *  so tests can supply a fake without any network access. */
-export interface GatewayClientLike {
-  verify(payload: PaymentPayload, requirements: PaymentRequirements): Promise<VerifyResponse>;
-  settle(payload: PaymentPayload, requirements: PaymentRequirements): Promise<SettleResponse>;
-  getSupported(): Promise<SupportedResponse>;
-}
-
-export interface GatewaySettlementProvider {
-  /** True when these requirements are a Circle Gateway batch payment and must
-   *  be routed to Gateway instead of the Stellar pipeline. */
-  handles(requirements: PaymentRequirements): boolean;
-  verify(payload: PaymentPayload, requirements: PaymentRequirements): Promise<VerifyResponse>;
-  /** Gateway's settle() is itself low-latency and guarantees settlement, so
-   *  it is called directly, not after a separate verify (Circle's guidance). */
-  settle(payload: PaymentPayload, requirements: PaymentRequirements): Promise<SettleResponse>;
-  getSupported(): Promise<SupportedResponse>;
-}
+/** How long we wait on Circle before giving up. Settle is documented as
+ *  low-latency, so this is generous rather than tight. */
+export const DEFAULT_GATEWAY_TIMEOUT_MS = 15_000;
 
 export interface GatewayProviderOptions {
   /** Circle Gateway API base URL, e.g. https://gateway-api-testnet.circle.com
    *  for Arc testnet. */
   url: string;
+  /** Per-call deadline. Defaults to DEFAULT_GATEWAY_TIMEOUT_MS. */
+  timeoutMs?: number;
   /** Test seam. Production leaves this undefined and gets a real
    *  BatchFacilitatorClient. */
   client?: GatewayClientLike;
 }
 
-export function createGatewayProvider(options: GatewayProviderOptions): GatewaySettlementProvider {
-  const client: GatewayClientLike =
-    options.client ??
-    (new BatchFacilitatorClient({ url: options.url }) as unknown as GatewayClientLike);
+type SdkVerifyArgs = Parameters<BatchFacilitatorClient["verify"]>;
+
+/** Adapt the real SDK client to the narrow interface.
+ *
+ *  The argument casts are deliberate and narrow, not a blanket
+ *  `as unknown as`: @circle-fin/x402-batching bundles its own copy of the x402
+ *  types, in which PaymentPayload.resource requires `description` and
+ *  `mimeType`, while @x402/core (what the rest of this service uses) makes both
+ *  optional. The payload is forwarded to Circle as JSON untouched, so this is a
+ *  type-level difference only; we do not invent the missing fields. The result
+ *  casts are no-ops in the SDK's default generic configuration. */
+function adaptSdkClient(url: string): GatewayClientLike {
+  const real = new BatchFacilitatorClient({ url });
   return {
-    handles: (requirements) => isBatchPayment(requirements as { extra?: Record<string, unknown> }),
-    verify: (payload, requirements) => client.verify(payload, requirements),
-    settle: (payload, requirements) => client.settle(payload, requirements),
-    getSupported: () => client.getSupported(),
+    verify: (payload, requirements) =>
+      real.verify(payload as SdkVerifyArgs[0], requirements as SdkVerifyArgs[1]) as Promise<VerifyResponse>,
+    settle: (payload, requirements) =>
+      real.settle(payload as SdkVerifyArgs[0], requirements as SdkVerifyArgs[1]) as Promise<SettleResponse>,
+    getSupported: () => real.getSupported() as Promise<SupportedResponse>,
   };
 }
 
-/**
- * Merge Gateway's supported kinds into the Stellar facilitator's own
- * /supported response, as Circle's guide prescribes: kinds, extensions and
- * signers from each side combined into one response. Duplicates (same
- * x402Version, scheme and network) are dropped, keeping the first, so the
- * Stellar entries always win a collision.
- */
-/** Structural subset of an x402 /supported response. Deliberately looser than
- *  @x402/core's SupportedResponse: facilitator.getSupported() types `network`
- *  as a plain string, Gateway's client as a CAIP-2 template literal, and this
- *  merge only needs to read and re-emit them. */
-export interface SupportedLike {
-  kinds: Array<{ x402Version: number; scheme: string; network: string; extra?: Record<string, unknown> }>;
-  extensions: string[];
-  signers: Record<string, string[]>;
-}
-
-export function mergeSupported<T extends SupportedLike>(base: T, gateway: SupportedLike): T {
-  const seen = new Set<string>();
-  const kinds = [...base.kinds, ...gateway.kinds].filter((k) => {
-    const key = `${k.x402Version}|${k.scheme}|${k.network}`;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  }) as T["kinds"];
-  const signers: Record<string, string[]> = { ...base.signers };
-  for (const [family, addrs] of Object.entries(gateway.signers ?? {})) {
-    signers[family] = [...new Set([...(signers[family] ?? []), ...addrs])];
-  }
+export function createGatewayProvider(options: GatewayProviderOptions): GatewaySettlementProvider {
+  const client = options.client ?? adaptSdkClient(options.url);
+  const ms = options.timeoutMs ?? DEFAULT_GATEWAY_TIMEOUT_MS;
   return {
-    ...base,
-    kinds,
-    extensions: [...new Set([...(base.extensions ?? []), ...(gateway.extensions ?? [])])],
-    signers,
+    handles: isGatewayBatchPayment,
+    verify: (payload, requirements) => withTimeout(client.verify(payload, requirements), ms, "verify"),
+    settle: (payload, requirements) => withTimeout(client.settle(payload, requirements), ms, "settle"),
+    getSupported: () => withTimeout(client.getSupported(), ms, "supported"),
   };
 }
