@@ -48,7 +48,7 @@ import {
   startAlertPoller,
 } from "./admin.js";
 import { registerAdminRoutes } from "./adminRoutes.js";
-import { mergeSupported, type GatewaySettlementProvider } from "./gateway.js";
+import { GatewayTimeoutError, mergeSupported, type GatewaySettlementProvider } from "./gatewayCore.js";
 
 interface FacilitatorRequestBody {
   x402Version?: number;
@@ -604,7 +604,8 @@ export async function buildServer(
       } catch (err) {
         request.log.error({ err }, "[gateway] verify failed");
         incrementVerifyTotal("failure");
-        return reply.status(502).send(verifyError("gateway_unavailable", { network: paymentRequirements.network }));
+        const reason = err instanceof GatewayTimeoutError ? "gateway_timeout" : "gateway_unavailable";
+        return reply.status(502).send(verifyError(reason, { network: paymentRequirements.network }));
       }
     }
     // Fix 2: shed obviously-malformed payloads at the route, before spending an
@@ -1161,16 +1162,33 @@ export async function buildServer(
     // pipeline, and are not dedup-keyed by a Stellar transaction hash. Gateway's
     // settle() is itself the idempotent, guaranteed-settlement call.
     if (paymentPayload && paymentRequirements && gateway?.handles(paymentRequirements)) {
+      // The operator kill switch is the one Stellar-pipeline gate that must
+      // also stop Gateway: "paused by operator" has to mean no settlements via
+      // this service, whichever rail they take. Same synchronous in-memory
+      // read, same 503 body as runSettlePipelineInner, checked BEFORE any call
+      // to Circle so a paused service never forwards a payment.
+      if (admin?.killSwitch.get().enabled) {
+        const reason = admin.killSwitch.get().reason ?? "paused by operator";
+        request.log.warn({ reason }, "[admin] gateway settle refused: kill switch is enabled");
+        return reply.status(503).send({ error: "service_paused", reason });
+      }
+      const gatewayStart = performance.now();
+      let gatewayOutcome: "success" | "failure" = "failure";
       try {
         const result = await gateway.settle(paymentPayload, paymentRequirements);
-        incrementSettleTotal(result.success === true ? "success" : "failure");
+        gatewayOutcome = result.success === true ? "success" : "failure";
         if (result.success !== true) incrementSettleErrorsTotal("other");
         return result;
       } catch (err) {
         request.log.error({ err }, "[gateway] settle failed");
-        incrementSettleTotal("failure");
         incrementSettleErrorsTotal("other");
-        return reply.status(502).send(settleError(paymentRequirements.network, "gateway_unavailable"));
+        // A timeout leaves the outcome UNKNOWN (see GatewayTimeoutError): the
+        // caller retries the same payload and Gateway rejects a replay.
+        const reason = err instanceof GatewayTimeoutError ? "gateway_timeout" : "gateway_unavailable";
+        return reply.status(502).send(settleError(paymentRequirements.network, reason));
+      } finally {
+        incrementSettleTotal(gatewayOutcome);
+        observeSettleDurationSeconds((performance.now() - gatewayStart) / 1000);
       }
     }
     // Idempotency guard (2026-09-19 incident — see settleDedup's own doc
