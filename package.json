@@ -14,6 +14,7 @@
     "backfill-embeddings": "tsx --env-file-if-exists=.env src/backfill-embeddings.ts"
   },
   "dependencies": {
+    "@circle-fin/x402-batching": "^4.0.1",
     "@fastify/cookie": "^11.1.2",
     "@fastify/cors": "^11.3.0",
     "@fastify/helmet": "^13.1.0",
@@ -22,11 +23,13 @@
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@stellar/stellar-sdk": "^16.0.1",
     "@x402/core": "2.20.0",
+    "@x402/evm": "^2.20.0",
     "@x402/extensions": "2.20.0",
     "@x402/stellar": "2.20.0",
     "fastify": "^5.12.1",
     "prom-client": "^15.1.3",
     "undici": "^8.10.0",
+    "viem": "^2.58.15",
     "voyageai": "^0.4.0",
     "zod": "^4.4.3"
   },
