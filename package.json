@@ -11,7 +11,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "backfill-embeddings": "tsx --env-file-if-exists=.env src/backfill-embeddings.ts"
+    "backfill-embeddings": "tsx --env-file-if-exists=.env src/backfill-embeddings.ts",
+    "e2e:gateway-arc": "node e2e/gateway-arc-testnet.mjs"
   },
   "dependencies": {
     "@circle-fin/x402-batching": "^4.0.1",

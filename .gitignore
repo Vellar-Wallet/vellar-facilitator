@@ -91,3 +91,6 @@ vitest.config.ts
 
 # No longer tracked in the repo
 docs/security-audit.md
+
+# Evidence written by e2e/gateway-arc-testnet.mjs (may contain wallet addresses)
+e2e/evidence/
